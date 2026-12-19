@@ -6,6 +6,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
+from urllib import parse as urllib_parse
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -548,24 +549,32 @@ class FakeResponse:
         return self._payload
 
 
-class FakeSession:
+class FakeTransport:
+    """模拟 urllib 传输层，记录请求并返回预设响应。"""
+
     def __init__(self, handler):
         self.handler = handler
-        self.headers = {}
         self.requests = []
         self.closed = False
 
-    def request(self, method, url, params=None, json=None, timeout=None):
-        self.requests.append(
-            {
-                "method": method,
-                "url": url,
-                "params": params,
-                "json": json,
-                "timeout": timeout,
-            }
-        )
-        return self.handler(method, url, params, json, timeout)
+    def __call__(self, req, timeout):
+        parsed = urllib_parse.urlsplit(req.full_url)
+        params = dict(urllib_parse.parse_qsl(parsed.query, keep_blank_values=True))
+        raw_body = req.data
+        json_body = json.loads(raw_body.decode("utf-8")) if raw_body else None
+        record = {
+            "method": req.get_method(),
+            "url": f"{parsed.scheme}://{parsed.netloc}{parsed.path}",
+            "params": params,
+            "json": json_body,
+            "timeout": timeout,
+            "headers": {k.lower(): v for k, v in req.header_items()},
+        }
+        self.requests.append(record)
+        resp = self.handler(record)
+        if isinstance(resp, FakeResponse):
+            return resp.status_code, dict(resp.headers), resp.content
+        return resp
 
     def close(self):
         self.closed = True
@@ -573,74 +582,78 @@ class FakeSession:
 
 class ClientTests(unittest.TestCase):
     def test_user_and_headers(self):
-        seen = {}
-
-        def handler(method, url, params, body, timeout):
-            seen["headers"] = dict(session.headers)
+        def handler(req):
             return FakeResponse(200, {"login": "alice"})
 
-        session = FakeSession(handler)
-        client = GitCodeClient("secret-token", session=session)
+        transport = FakeTransport(handler)
+        client = GitCodeClient("secret-token", transport=transport)
         user = client.get_current_user()
         self.assertEqual(user["login"], "alice")
-        self.assertEqual(seen["headers"]["Authorization"], "Bearer secret-token")
-        self.assertEqual(seen["headers"]["PRIVATE-TOKEN"], "secret-token")
-        self.assertEqual(session.requests[0]["url"], "https://api.gitcode.com/api/v5/user")
+        headers = transport.requests[0]["headers"]
+        self.assertEqual(headers["authorization"], "Bearer secret-token")
+        self.assertEqual(headers["private-token"], "secret-token")
+        self.assertEqual(headers["accept"], "application/json")
+        self.assertEqual(
+            transport.requests[0]["url"], "https://api.gitcode.com/api/v5/user"
+        )
 
     def test_org_pr_pagination_and_updated_after(self):
-        def handler(method, url, params, body, timeout):
-            self.assertTrue(url.endswith("/org/Cangjie/pull_requests"))
-            self.assertEqual(params["state"], "open")
-            if params["page"] == 1:
+        def handler(req):
+            self.assertTrue(req["url"].endswith("/org/Cangjie/pull_requests"))
+            self.assertEqual(req["params"]["state"], "open")
+            if req["params"]["page"] == "1":
                 return FakeResponse(200, [{"number": 1}, {"number": 2}])
             return FakeResponse(200, [{"number": 3}])
 
-        session = FakeSession(handler)
-        client = GitCodeClient("t", session=session)
+        transport = FakeTransport(handler)
+        client = GitCodeClient("t", transport=transport)
         since = datetime(2026, 12, 19, 1, 0, tzinfo=timezone.utc)
         prs = client.get_org_open_pull_requests(
             "Cangjie", updated_after=since, per_page=2
         )
         self.assertEqual([p["number"] for p in prs], [1, 2, 3])
-        self.assertEqual(len(session.requests), 2)
+        self.assertEqual(len(transport.requests), 2)
         self.assertEqual(
-            session.requests[0]["params"]["updated_after"], since.isoformat()
+            transport.requests[0]["params"]["updated_after"], since.isoformat()
         )
 
     def test_comments_pagination_and_reply_preserved(self):
-        def handler(method, url, params, body, timeout):
-            self.assertTrue(url.endswith("/repos/Cangjie/repo/pulls/7/comments"))
-            if params["page"] == 1:
+        def handler(req):
+            self.assertTrue(
+                req["url"].endswith("/repos/Cangjie/repo/pulls/7/comments")
+            )
+            if req["params"]["page"] == "1":
                 return FakeResponse(200, [{"id": 1, "reply": [{"id": 2}]}])
             return FakeResponse(200, [])
 
-        client = GitCodeClient("t", session=FakeSession(handler))
+        client = GitCodeClient("t", transport=FakeTransport(handler))
         comments = client.get_pull_comments("Cangjie", "repo", 7, per_page=1)
         self.assertEqual(len(comments), 1)
         self.assertEqual(comments[0]["reply"][0]["id"], 2)
 
     def test_add_assignee_body_is_additive_style(self):
-        def handler(method, url, params, body, timeout):
+        def handler(req):
             return FakeResponse(200, {"assignees_number": 2})
 
-        session = FakeSession(handler)
-        client = GitCodeClient("t", session=session)
+        transport = FakeTransport(handler)
+        client = GitCodeClient("t", transport=transport)
         client.add_assignee("Cangjie", "repo", 5, "me", ["bob", "me"])
-        req = session.requests[0]
+        req = transport.requests[0]
         self.assertEqual(req["method"], "POST")
         self.assertEqual(req["json"], {"assignees": "bob,me"})
         self.assertTrue(req["url"].endswith("/repos/Cangjie/repo/pulls/5/assignees"))
+        self.assertEqual(req["headers"]["content-type"], "application/json")
 
     def test_add_reviewer_and_pass_approval_payloads(self):
-        def handler(method, url, params, body, timeout):
+        def handler(req):
             return FakeResponse(200, {})
 
-        session = FakeSession(handler)
-        client = GitCodeClient("t", session=session)
+        transport = FakeTransport(handler)
+        client = GitCodeClient("t", transport=transport)
         client.add_reviewer("Cangjie", "repo", 5, "me")
         client.pass_review("Cangjie", "repo", 5)
         client.pass_approval(123, 5)
-        reqs = session.requests
+        reqs = transport.requests
         self.assertEqual(reqs[0]["json"], {"reviewers": "me", "add": True})
         self.assertEqual(reqs[1]["json"], {"force": False})
         self.assertEqual(
@@ -654,15 +667,15 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(reqs[2]["method"], "PUT")
 
     def test_unauthorized_raises_without_retry(self):
-        def handler(method, url, params, body, timeout):
+        def handler(req):
             return FakeResponse(401, {"message": "bad token"})
 
-        session = FakeSession(handler)
-        client = GitCodeClient("t", session=session)
+        transport = FakeTransport(handler)
+        client = GitCodeClient("t", transport=transport)
         with self.assertRaises(ApiError) as ctx:
             client.get_current_user()
         self.assertEqual(ctx.exception.status, 401)
-        self.assertEqual(len(session.requests), 1)
+        self.assertEqual(len(transport.requests), 1)
 
     def test_429_retry_then_success(self):
         responses = [
@@ -670,16 +683,46 @@ class ClientTests(unittest.TestCase):
             FakeResponse(200, {"login": "alice"}),
         ]
 
-        def handler(method, url, params, body, timeout):
+        def handler(req):
             return responses.pop(0)
 
-        session = FakeSession(handler)
-        client = GitCodeClient("t", session=session, max_retries=2)
+        transport = FakeTransport(handler)
+        client = GitCodeClient("t", transport=transport, max_retries=2)
         with patch.object(mod.time, "sleep") as sleep_mock:
             user = client.get_current_user()
         self.assertEqual(user["login"], "alice")
-        self.assertEqual(len(session.requests), 2)
+        self.assertEqual(len(transport.requests), 2)
         sleep_mock.assert_called()
+
+    def test_network_error_retry_then_success(self):
+        from urllib import error as urllib_error
+
+        attempts = {"count": 0}
+
+        def handler(req):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise urllib_error.URLError("temporary network error")
+            return FakeResponse(200, {"login": "alice"})
+
+        transport = FakeTransport(handler)
+        client = GitCodeClient("t", transport=transport, max_retries=2)
+        with patch.object(mod.time, "sleep") as sleep_mock:
+            user = client.get_current_user()
+        self.assertEqual(user["login"], "alice")
+        self.assertEqual(attempts["count"], 2)
+        sleep_mock.assert_called()
+
+    def test_http_error_body_decoded_and_non_json_fallback(self):
+        def handler(req):
+            return FakeResponse(500, None, text="server exploded")
+
+        transport = FakeTransport(handler)
+        client = GitCodeClient("t", transport=transport, max_retries=0)
+        with self.assertRaises(ApiError) as ctx:
+            client.get_current_user()
+        self.assertEqual(ctx.exception.status, 500)
+        self.assertIn("server exploded", str(ctx.exception))
 
 
 class TokenTests(unittest.TestCase):

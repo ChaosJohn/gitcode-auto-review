@@ -22,10 +22,10 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator
-from urllib.parse import quote
-
-import requests
+from typing import Any, Callable, Iterator
+from urllib import error as urllib_error
+from urllib import request as urllib_request
+from urllib.parse import quote, urlencode
 
 logger = logging.getLogger("gitcode-pr-bot")
 
@@ -127,6 +127,27 @@ class ApiError(Exception):
         return self.message
 
 
+# 传输函数签名：(urllib.request.Request, timeout) -> (status, headers, body)
+Transport = Callable[[urllib_request.Request, float], tuple[int, dict[str, str], bytes]]
+
+
+def _default_transport(
+    req: urllib_request.Request, timeout: float
+) -> tuple[int, dict[str, str], bytes]:
+    try:
+        with urllib_request.urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", None) or resp.getcode()
+            headers = dict(resp.headers.items())
+            return int(status), headers, resp.read()
+    except urllib_error.HTTPError as exc:
+        try:
+            body = exc.read()
+        except Exception:
+            body = b""
+        headers = dict(exc.headers.items()) if exc.headers else {}
+        return int(exc.code), headers, body
+
+
 class GitCodeClient:
     def __init__(
         self,
@@ -134,24 +155,23 @@ class GitCodeClient:
         *,
         timeout: float = 30.0,
         max_retries: int = 3,
-        session: requests.Session | None = None,
+        transport: Transport | None = None,
     ):
         self.token = token
         self.timeout = timeout
         self.max_retries = max_retries
-        self.session = session or requests.Session()
-        self.session.headers.update(
-            {
-                "Accept": "application/json",
-                "Authorization": f"Bearer {token}",
-                "PRIVATE-TOKEN": token,
-                "User-Agent": "gitcode-pr-bot/1.0",
-            }
-        )
+        self._transport: Transport = transport or _default_transport
+        self.headers = {
+            "Accept": "application/json",
+            "Authorization": f"Bearer {token}",
+            "PRIVATE-TOKEN": token,
+            "User-Agent": "gitcode-pr-bot/1.0",
+        }
         self._repository_cache: dict[str, dict[str, Any]] = {}
 
     def close(self) -> None:
-        self.session.close()
+        # 纯标准库 urllib 实现无需显式关闭连接
+        pass
 
     # -- 底层请求 ----------------------------------------------------------
 
@@ -164,18 +184,26 @@ class GitCodeClient:
         json_body: dict[str, Any] | None = None,
         allow_404: bool = False,
     ) -> Any:
+        full_url = url
+        if params:
+            filtered = {k: v for k, v in params.items() if v is not None}
+            if filtered:
+                full_url = f"{url}?{urlencode(filtered)}"
+
+        data: bytes | None = None
+        headers = dict(self.headers)
+        if json_body is not None:
+            data = json.dumps(json_body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+
         last_exc: Exception | None = None
-        resp = None
         for attempt in range(self.max_retries + 1):
+            req = urllib_request.Request(
+                full_url, data=data, headers=headers, method=method
+            )
             try:
-                resp = self.session.request(
-                    method,
-                    url,
-                    params=params,
-                    json=json_body,
-                    timeout=self.timeout,
-                )
-            except requests.RequestException as exc:
+                status, resp_headers, body = self._transport(req, self.timeout)
+            except (urllib_error.URLError, TimeoutError, OSError) as exc:
                 last_exc = exc
                 if attempt >= self.max_retries:
                     raise ApiError(None, f"请求失败（{method} {url}）: {exc}") from exc
@@ -186,12 +214,12 @@ class GitCodeClient:
                 time.sleep(wait)
                 continue
 
-            if resp.status_code == 429 or resp.status_code >= 500:
+            if status == 429 or status >= 500:
                 if attempt < self.max_retries:
-                    wait = self._retry_wait(resp, attempt)
+                    wait = self._retry_wait(resp_headers, attempt)
                     logger.warning(
                         "HTTP %s，%s 秒后重试（%s %s）",
-                        resp.status_code,
+                        status,
                         wait,
                         method,
                         url,
@@ -199,31 +227,31 @@ class GitCodeClient:
                     time.sleep(wait)
                     continue
 
-            if resp.status_code in (401, 403):
+            if status in (401, 403):
                 raise ApiError(
-                    resp.status_code,
+                    status,
                     "鉴权失败，请检查 ~/.gitcode_token 是否有效且具备操作权限",
                 )
-            if resp.status_code == 404:
+            if status == 404:
                 if allow_404:
                     return None
                 raise ApiError(404, f"接口或资源不存在: {method} {url}")
-            if not resp.ok:
+            if not (200 <= status < 300):
                 raise ApiError(
-                    resp.status_code,
-                    f"{method} {url} 返回 {resp.status_code}: {self._body_snippet(resp)}",
+                    status,
+                    f"{method} {url} 返回 {status}: {self._body_snippet(body)}",
                 )
-            return self._decode(resp)
+            return self._decode(body)
 
         raise ApiError(None, f"请求失败（{method} {url}）: {last_exc}")
 
     @staticmethod
-    def _retry_wait(resp: Any, attempt: int) -> float:
+    def _retry_wait(headers: dict[str, str], attempt: int) -> float:
         header = None
-        try:
-            header = resp.headers.get("Retry-After")
-        except Exception:
-            header = None
+        for key, value in (headers or {}).items():
+            if str(key).lower() == "retry-after":
+                header = value
+                break
         if header:
             try:
                 return max(0.0, min(float(header), 60.0))
@@ -232,20 +260,21 @@ class GitCodeClient:
         return float(min(2**attempt, 30))
 
     @staticmethod
-    def _decode(resp: Any) -> Any:
-        if not getattr(resp, "content", b""):
+    def _decode(body: bytes) -> Any:
+        if not body:
             return None
+        text = body.decode("utf-8", errors="replace")
         try:
-            return resp.json()
+            return json.loads(text)
         except ValueError:
-            return resp.text
+            return text
 
     @staticmethod
-    def _body_snippet(resp: Any) -> str:
-        try:
-            text = resp.text or ""
-        except Exception:
-            text = ""
+    def _body_snippet(body: bytes) -> str:
+        if isinstance(body, (bytes, bytearray)):
+            text = body.decode("utf-8", errors="replace")
+        else:
+            text = str(body)
         return text[:300].replace("\n", " ")
 
     # -- 业务接口 ----------------------------------------------------------
