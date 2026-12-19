@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """GitCode PR @提及自动审查/评审机器人。
 
-每分钟轮询 GitCode 指定组织（默认 Cangjie）下所有开放 PR 的评论，发现启动后
+每 3 分钟轮询 GitCode 指定组织（默认 Cangjie）下所有开放 PR 的评论，发现启动后
 新增的 @自己 评论时，把自己加入 PR 的审查人（assignees）与评审人
 （approval_reviewers），并通过审查和评审。
 
@@ -36,7 +36,7 @@ INTERNAL_API_PREFIX = "/issuepr/api/v1"
 DEFAULT_TOKEN_FILE = "~/.gitcode_token"
 DEFAULT_STATE_FILE = "~/.gitcode_pr_bot_state.json"
 DEFAULT_ORG = "Cangjie"
-DEFAULT_INTERVAL = 60.0
+DEFAULT_INTERVAL = 180.0
 DEFAULT_FULL_SCAN_INTERVAL = 300.0
 POLL_BUFFER_SECONDS = 120
 OPEN_STATES = {"open", "opened"}
@@ -992,7 +992,7 @@ def _env_float(name: str, default: float) -> float:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="GitCode PR @提及自动审查/评审机器人（每分钟轮询）"
+        description="GitCode PR @提及自动审查/评审机器人（每 3 分钟轮询）"
     )
     parser.add_argument(
         "--token-file",
@@ -1008,7 +1008,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--interval",
         type=float,
         default=_env_float("GITCODE_POLL_INTERVAL", DEFAULT_INTERVAL),
-        help="轮询间隔秒数（默认 60）",
+        help="轮询间隔秒数（默认 180，即 3 分钟）",
     )
     parser.add_argument(
         "--full-scan-interval",
