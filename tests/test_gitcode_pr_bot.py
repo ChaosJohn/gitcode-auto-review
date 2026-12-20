@@ -55,9 +55,17 @@ class FakeClient:
         self.calls.append(("get_current_user",))
         return {"login": self.login}
 
-    def get_org_open_pull_requests(self, org, *, updated_after=None, per_page=100):
-        self.calls.append(("org_prs", org, updated_after, per_page))
-        return copy.deepcopy(self.org_prs)
+    def get_repo_open_pull_requests(
+        self, owner, repo, *, updated_after=None, per_page=100
+    ):
+        self.calls.append(("repo_prs", owner, repo, updated_after, per_page))
+        result = []
+        for pr in self.org_prs:
+            repo_obj = (pr.get("base") or {}).get("repo") or {}
+            owner_path = ((repo_obj.get("name_space") or {}).get("path")) or owner
+            if repo_obj.get("path") == repo and owner_path == owner:
+                result.append(copy.deepcopy(pr))
+        return result
 
     def get_pull_comments(self, owner, repo, number, *, per_page=100):
         self.calls.append(("comments", owner, repo, number))
@@ -139,6 +147,7 @@ class BotTestCase(unittest.TestCase):
             self.client,
             self.state,
             org="Cangjie",
+            repos=("repo",),
             full_scan_interval=300,
         )
         with patch.object(mod, "utcnow", return_value=T0):
@@ -155,6 +164,7 @@ class BotTestCase(unittest.TestCase):
         assignees=None,
         reviewers=None,
         comments=None,
+        notes=None,
     ):
         key = (owner, repo, number)
         self.client.pulls[key] = {
@@ -167,20 +177,21 @@ class BotTestCase(unittest.TestCase):
             else [],
         }
         self.client.comments[key] = copy.deepcopy(comments) if comments else []
-        self.client.org_prs.append(
-            {
-                "number": number,
-                "state": state,
-                "base": {
-                    "repo": {
-                        "path": repo,
-                        "name_space": {"path": owner},
-                        "full_name": f"{owner}/{repo}",
-                    }
-                },
-                "url": f"https://api.gitcode.com/api/v5/repos/{owner}/{repo}/pulls/{number}",
-            }
-        )
+        pr_item = {
+            "number": number,
+            "state": state,
+            "base": {
+                "repo": {
+                    "path": repo,
+                    "name_space": {"path": owner},
+                    "full_name": f"{owner}/{repo}",
+                }
+            },
+            "url": f"https://api.gitcode.com/api/v5/repos/{owner}/{repo}/pulls/{number}",
+        }
+        if notes is not None:
+            pr_item["notes"] = notes
+        self.client.org_prs.append(pr_item)
 
     def poll(self, now):
         with patch.object(mod, "utcnow", return_value=now):
@@ -502,14 +513,82 @@ class PollBehaviorTests(BotTestCase):
         self.add_pr(comments=[])
         t1 = T0 + timedelta(seconds=60)
         self.poll(t1)
-        org_calls = [c for c in self.client.calls if c[0] == "org_prs"]
-        self.assertEqual(org_calls[-1][2], T0 - timedelta(seconds=120))
+        repo_calls = [c for c in self.client.calls if c[0] == "repo_prs"]
+        self.assertEqual(repo_calls[-1][3], T0 - timedelta(seconds=120))
 
         t2 = T0 + timedelta(seconds=400)
         self.poll(t2)
-        org_calls = [c for c in self.client.calls if c[0] == "org_prs"]
-        self.assertIsNone(org_calls[-1][2])
+        repo_calls = [c for c in self.client.calls if c[0] == "repo_prs"]
+        self.assertEqual(repo_calls[-1][3], T0 - timedelta(seconds=120))
         self.assertEqual(self.state.data["last_full_scan_at"], t2.isoformat())
+
+    def test_comment_marker_skips_unchanged_and_refetches_on_update(self):
+        self.add_pr(
+            notes=1,
+            comments=[
+                make_comment("hello", T0 + timedelta(seconds=30), author="alice")
+            ],
+        )
+        t1 = T0 + timedelta(seconds=60)
+        self.poll(t1)
+        self.assertEqual(self.client.call_names().count("comments"), 1)
+        self.assertEqual(self.pr_record()["comment_marker"], "c:1")
+
+        # PR 因代码推送等更新但评论数不变，应跳过评论拉取
+        self.client.org_prs[0]["updated_at"] = (
+            t1 + timedelta(seconds=10)
+        ).isoformat()
+        t2 = T0 + timedelta(seconds=400)
+        self.poll(t2)
+        self.assertEqual(self.client.call_names().count("comments"), 1)
+        self.assertNotIn("get_pull", self.client.call_names())
+
+        # 评论数变化且出现新 @，应重新拉取并处理
+        self.client.org_prs[0]["notes"] = 2
+        self.client.comments[("Cangjie", "repo", 12)].append(
+            make_comment(
+                "@me 请再看下", t2 + timedelta(seconds=30), author="alice", cid=2
+            )
+        )
+        t3 = t2 + timedelta(seconds=60)
+        stats = self.poll(t3)
+        self.assertEqual(self.client.call_names().count("comments"), 2)
+        self.assertEqual(stats.approved, 1)
+        self.assertEqual(self.pr_record()["comment_marker"], "c:2")
+
+    def test_only_configured_repos_are_scanned(self):
+        self.add_pr(
+            owner="Cangjie",
+            repo="other_repo",
+            number=99,
+            comments=[
+                make_comment("@me", T0 + timedelta(seconds=30), author="alice")
+            ],
+        )
+        stats = self.poll(T0 + timedelta(seconds=60))
+        self.assertEqual(stats.prs_scanned, 0)
+        self.assertNotIn("comments", self.client.call_names())
+        repo_calls = [c[:3] for c in self.client.calls if c[0] == "repo_prs"]
+        self.assertEqual(repo_calls, [("repo_prs", "Cangjie", "repo")])
+
+    def test_repos_config_default_and_custom(self):
+        client = FakeClient()
+        state = StateStore(Path(self.tmp.name) / "state2.json")
+        bot = PrBot(client, state, org="Cangjie")
+        self.assertEqual(
+            bot.repos,
+            (
+                ("Cangjie", "cangjie_runtime"),
+                ("Cangjie", "cangjie_stdx"),
+                ("Cangjie", "cangjie_test"),
+            ),
+        )
+        bot2 = PrBot(
+            client, state, org="MyOrg", repos="repoA, MyOrg/repoB, repoa"
+        )
+        self.assertEqual(
+            bot2.repos, (("MyOrg", "repoA"), ("MyOrg", "repoB"))
+        )
 
     def test_state_persists_between_instances(self):
         self.add_pr(
@@ -586,7 +665,7 @@ class ClientTests(unittest.TestCase):
             return FakeResponse(200, {"login": "alice"})
 
         transport = FakeTransport(handler)
-        client = GitCodeClient("secret-token", transport=transport)
+        client = GitCodeClient("secret-token", transport=transport, rate_limit_per_minute=0)
         user = client.get_current_user()
         self.assertEqual(user["login"], "alice")
         headers = transport.requests[0]["headers"]
@@ -597,19 +676,23 @@ class ClientTests(unittest.TestCase):
             transport.requests[0]["url"], "https://api.gitcode.com/api/v5/user"
         )
 
-    def test_org_pr_pagination_and_updated_after(self):
+    def test_repo_pr_pagination_and_updated_after(self):
         def handler(req):
-            self.assertTrue(req["url"].endswith("/org/Cangjie/pull_requests"))
+            self.assertTrue(
+                req["url"].endswith("/repos/Cangjie/cangjie_runtime/pulls")
+            )
             self.assertEqual(req["params"]["state"], "open")
+            self.assertEqual(req["params"]["sort"], "updated")
+            self.assertEqual(req["params"]["direction"], "desc")
             if req["params"]["page"] == "1":
                 return FakeResponse(200, [{"number": 1}, {"number": 2}])
             return FakeResponse(200, [{"number": 3}])
 
         transport = FakeTransport(handler)
-        client = GitCodeClient("t", transport=transport)
+        client = GitCodeClient("t", transport=transport, rate_limit_per_minute=0)
         since = datetime(2026, 12, 19, 1, 0, tzinfo=timezone.utc)
-        prs = client.get_org_open_pull_requests(
-            "Cangjie", updated_after=since, per_page=2
+        prs = client.get_repo_open_pull_requests(
+            "Cangjie", "cangjie_runtime", updated_after=since, per_page=2
         )
         self.assertEqual([p["number"] for p in prs], [1, 2, 3])
         self.assertEqual(len(transport.requests), 2)
@@ -626,7 +709,9 @@ class ClientTests(unittest.TestCase):
                 return FakeResponse(200, [{"id": 1, "reply": [{"id": 2}]}])
             return FakeResponse(200, [])
 
-        client = GitCodeClient("t", transport=FakeTransport(handler))
+        client = GitCodeClient(
+            "t", transport=FakeTransport(handler), rate_limit_per_minute=0
+        )
         comments = client.get_pull_comments("Cangjie", "repo", 7, per_page=1)
         self.assertEqual(len(comments), 1)
         self.assertEqual(comments[0]["reply"][0]["id"], 2)
@@ -636,7 +721,7 @@ class ClientTests(unittest.TestCase):
             return FakeResponse(200, {"assignees_number": 2})
 
         transport = FakeTransport(handler)
-        client = GitCodeClient("t", transport=transport)
+        client = GitCodeClient("t", transport=transport, rate_limit_per_minute=0)
         client.add_assignee("Cangjie", "repo", 5, "me", ["bob", "me"])
         req = transport.requests[0]
         self.assertEqual(req["method"], "POST")
@@ -649,7 +734,7 @@ class ClientTests(unittest.TestCase):
             return FakeResponse(200, {})
 
         transport = FakeTransport(handler)
-        client = GitCodeClient("t", transport=transport)
+        client = GitCodeClient("t", transport=transport, rate_limit_per_minute=0)
         client.add_reviewer("Cangjie", "repo", 5, "me")
         client.pass_review("Cangjie", "repo", 5)
         client.pass_approval(123, 5)
@@ -671,7 +756,7 @@ class ClientTests(unittest.TestCase):
             return FakeResponse(401, {"message": "bad token"})
 
         transport = FakeTransport(handler)
-        client = GitCodeClient("t", transport=transport)
+        client = GitCodeClient("t", transport=transport, rate_limit_per_minute=0)
         with self.assertRaises(ApiError) as ctx:
             client.get_current_user()
         self.assertEqual(ctx.exception.status, 401)
@@ -687,12 +772,48 @@ class ClientTests(unittest.TestCase):
             return responses.pop(0)
 
         transport = FakeTransport(handler)
-        client = GitCodeClient("t", transport=transport, max_retries=2)
+        client = GitCodeClient(
+            "t", transport=transport, max_retries=2, rate_limit_per_minute=0
+        )
         with patch.object(mod.time, "sleep") as sleep_mock:
             user = client.get_current_user()
         self.assertEqual(user["login"], "alice")
         self.assertEqual(len(transport.requests), 2)
         sleep_mock.assert_called()
+
+    def test_429_without_retry_after_waits_full_minute(self):
+        responses = [
+            FakeResponse(429, {"message": "rate limited"}),
+            FakeResponse(200, {"login": "alice"}),
+        ]
+        transport = FakeTransport(lambda req: responses.pop(0))
+        client = GitCodeClient(
+            "t", transport=transport, max_retries=1, rate_limit_per_minute=0
+        )
+        with patch.object(mod.time, "sleep") as sleep_mock:
+            user = client.get_current_user()
+        self.assertEqual(user["login"], "alice")
+        sleep_mock.assert_called_once_with(60.0)
+
+    def test_client_rate_limit_spaces_requests(self):
+        transport = FakeTransport(lambda req: FakeResponse(200, {"login": "alice"}))
+        client = GitCodeClient("t", transport=transport, rate_limit_per_minute=15)
+        now = [0.0]
+        sleeps = []
+
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+            now[0] += seconds
+
+        with (
+            patch.object(mod.time, "monotonic", side_effect=lambda: now[0]),
+            patch.object(mod.time, "sleep", side_effect=fake_sleep),
+        ):
+            client.get_current_user()
+            client.get_current_user()
+            client.get_current_user()
+        self.assertEqual(len(transport.requests), 3)
+        self.assertEqual(sleeps, [4.0, 4.0])
 
     def test_network_error_retry_then_success(self):
         from urllib import error as urllib_error
@@ -706,7 +827,9 @@ class ClientTests(unittest.TestCase):
             return FakeResponse(200, {"login": "alice"})
 
         transport = FakeTransport(handler)
-        client = GitCodeClient("t", transport=transport, max_retries=2)
+        client = GitCodeClient(
+            "t", transport=transport, max_retries=2, rate_limit_per_minute=0
+        )
         with patch.object(mod.time, "sleep") as sleep_mock:
             user = client.get_current_user()
         self.assertEqual(user["login"], "alice")
@@ -718,11 +841,25 @@ class ClientTests(unittest.TestCase):
             return FakeResponse(500, None, text="server exploded")
 
         transport = FakeTransport(handler)
-        client = GitCodeClient("t", transport=transport, max_retries=0)
+        client = GitCodeClient(
+            "t", transport=transport, max_retries=0, rate_limit_per_minute=0
+        )
         with self.assertRaises(ApiError) as ctx:
             client.get_current_user()
         self.assertEqual(ctx.exception.status, 500)
         self.assertIn("server exploded", str(ctx.exception))
+
+
+class ConfigTests(unittest.TestCase):
+    def test_cli_repos_default_and_override(self):
+        with patch.dict(mod.os.environ, {}, clear=True):
+            parser = mod.build_arg_parser()
+            args = parser.parse_args([])
+            self.assertEqual(
+                args.repos, "cangjie_runtime,cangjie_stdx,cangjie_test"
+            )
+            args = parser.parse_args(["--repos", "repo_a,repo_b"])
+            self.assertEqual(args.repos, "repo_a,repo_b")
 
 
 class TokenTests(unittest.TestCase):

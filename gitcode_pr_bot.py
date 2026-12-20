@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """GitCode PR @提及自动审查/评审机器人。
 
-每 3 分钟轮询 GitCode 指定组织（默认 Cangjie）下所有开放 PR 的评论，发现启动后
-新增的 @自己 评论时，把自己加入 PR 的审查人（assignees）与评审人
-（approval_reviewers），并通过审查和评审。
+每 3 分钟轮询 GitCode 指定组织（默认 Cangjie）下指定仓库（默认 cangjie_runtime、
+cangjie_stdx、cangjie_test）的开放 PR 评论，发现启动后新增的 @自己 评论时，
+把自己加入 PR 的审查人（assignees）与评审人（approval_reviewers），并通过审查和评审。
+仅当 PR 评论有更新时才拉取该 PR 的评论。
 
 重新通过规则：记录上次通过的时间与 head sha；仅当代码发生变动（head sha
 变化）且存在晚于上次通过时间的新的 @ 时，才重新通过。
@@ -19,10 +20,11 @@ import re
 import signal
 import sys
 import time
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 from urllib.parse import quote, urlencode
@@ -36,8 +38,13 @@ INTERNAL_API_PREFIX = "/issuepr/api/v1"
 DEFAULT_TOKEN_FILE = "~/.gitcode_token"
 DEFAULT_STATE_FILE = "~/.gitcode_pr_bot_state.json"
 DEFAULT_ORG = "Cangjie"
+DEFAULT_REPOS = ("cangjie_runtime", "cangjie_stdx", "cangjie_test")
 DEFAULT_INTERVAL = 180.0
 DEFAULT_FULL_SCAN_INTERVAL = 300.0
+# GitCode 限流为每用户每分钟 25 次，预留余量给同一 token 的其他程序
+DEFAULT_RATE_LIMIT_PER_MINUTE = 15
+RATE_LIMIT_WINDOW_SECONDS = 60.0
+RATE_LIMIT_429_DEFAULT_WAIT = 60.0
 POLL_BUFFER_SECONDS = 120
 OPEN_STATES = {"open", "opened"}
 
@@ -156,10 +163,14 @@ class GitCodeClient:
         timeout: float = 30.0,
         max_retries: int = 3,
         transport: Transport | None = None,
+        rate_limit_per_minute: float = DEFAULT_RATE_LIMIT_PER_MINUTE,
     ):
         self.token = token
         self.timeout = timeout
         self.max_retries = max_retries
+        self.rate_limit_per_minute = rate_limit_per_minute
+        self._request_times: deque[float] = deque()
+        self._last_request_at: float | None = None
         self._transport: Transport = transport or _default_transport
         self.headers = {
             "Accept": "application/json",
@@ -174,6 +185,29 @@ class GitCodeClient:
         pass
 
     # -- 底层请求 ----------------------------------------------------------
+
+    def _throttle(self) -> None:
+        """客户端限速，避免在短时间内突发请求触发 GitCode 429。"""
+        if self.rate_limit_per_minute <= 0:
+            return
+        window = RATE_LIMIT_WINDOW_SECONDS
+        min_interval = window / self.rate_limit_per_minute
+        now = time.monotonic()
+        while self._request_times and now - self._request_times[0] >= window:
+            self._request_times.popleft()
+        wait = 0.0
+        if self._last_request_at is not None:
+            wait = max(wait, self._last_request_at + min_interval - now)
+        if len(self._request_times) >= self.rate_limit_per_minute:
+            wait = max(wait, self._request_times[0] + window - now)
+        if wait > 0:
+            logger.debug("本地限速：等待 %.2f 秒", wait)
+            time.sleep(wait)
+            now = time.monotonic()
+            while self._request_times and now - self._request_times[0] >= window:
+                self._request_times.popleft()
+        self._request_times.append(now)
+        self._last_request_at = now
 
     def _request(
         self,
@@ -198,6 +232,7 @@ class GitCodeClient:
 
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
+            self._throttle()
             req = urllib_request.Request(
                 full_url, data=data, headers=headers, method=method
             )
@@ -216,7 +251,7 @@ class GitCodeClient:
 
             if status == 429 or status >= 500:
                 if attempt < self.max_retries:
-                    wait = self._retry_wait(resp_headers, attempt)
+                    wait = self._retry_wait(resp_headers, attempt, status)
                     logger.warning(
                         "HTTP %s，%s 秒后重试（%s %s）",
                         status,
@@ -246,7 +281,9 @@ class GitCodeClient:
         raise ApiError(None, f"请求失败（{method} {url}）: {last_exc}")
 
     @staticmethod
-    def _retry_wait(headers: dict[str, str], attempt: int) -> float:
+    def _retry_wait(
+        headers: dict[str, str], attempt: int, status: int | None = None
+    ) -> float:
         header = None
         for key, value in (headers or {}).items():
             if str(key).lower() == "retry-after":
@@ -257,6 +294,8 @@ class GitCodeClient:
                 return max(0.0, min(float(header), 60.0))
             except (TypeError, ValueError):
                 pass
+        if status == 429:
+            return RATE_LIMIT_429_DEFAULT_WAIT
         return float(min(2**attempt, 30))
 
     @staticmethod
@@ -285,9 +324,10 @@ class GitCodeClient:
             raise ApiError(None, f"/user 返回格式异常: {str(data)[:200]}")
         return data
 
-    def get_org_open_pull_requests(
+    def get_repo_open_pull_requests(
         self,
-        org: str,
+        owner: str,
+        repo: str,
         *,
         updated_after: datetime | None = None,
         per_page: int = 100,
@@ -305,7 +345,8 @@ class GitCodeClient:
             params = dict(base_params, page=page)
             data = self._request(
                 "GET",
-                f"{API_BASE}/org/{quote(org, safe='')}/pull_requests",
+                f"{API_BASE}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
+                f"/pulls",
                 params=params,
             )
             items = _as_list(data)
@@ -619,41 +660,86 @@ def _pass_flags(detail: dict[str, Any], login: str) -> tuple[bool, bool]:
     return review_ok, approval_ok
 
 
-def _extract_pr_target(pr: dict[str, Any]) -> tuple[str | None, str | None, int | None]:
-    number: Any = pr.get("number", pr.get("iid"))
-    try:
-        number = int(number) if number is not None else None
-    except (TypeError, ValueError):
-        number = None
-
-    base = pr.get("base") if isinstance(pr.get("base"), dict) else {}
-    repo_obj = base.get("repo") if isinstance(base.get("repo"), dict) else {}
-    owner = _nested(repo_obj, "namespace", "path") or _nested(
-        repo_obj, "name_space", "path"
-    )
-    name = repo_obj.get("path")
-    full_name = repo_obj.get("full_name")
-    if (not owner or not name) and isinstance(full_name, str) and "/" in full_name:
-        o, n = full_name.split("/", 1)
-        owner = owner or o
-        name = name or n
-    if not owner or not name:
-        url = pr.get("url")
-        if isinstance(url, str):
-            match = re.search(r"/repos/([^/]+)/([^/]+)/pulls/(\d+)", url)
-            if match:
-                owner = owner or match.group(1)
-                name = name or match.group(2)
-                if number is None:
-                    number = int(match.group(3))
-    return (str(owner) if owner else None, str(name) if name else None, number)
-
-
 def _parse_pr_key(key: str) -> tuple[str, str, int] | None:
     match = re.match(r"^([^/#]+)/([^#]+)#(\d+)$", key or "")
     if not match:
         return None
     return match.group(1), match.group(2), int(match.group(3))
+
+
+def parse_target_repos(
+    value: str | Iterable[str] | None, org: str
+) -> tuple[tuple[str, str], ...]:
+    """解析仓库配置（逗号分隔或可迭代），返回去重后的 (owner, repo) 列表。"""
+    if value is None:
+        items = list(DEFAULT_REPOS)
+    elif isinstance(value, str):
+        items = [part.strip() for part in value.split(",") if part.strip()]
+        if not items:
+            items = list(DEFAULT_REPOS)
+    else:
+        items = [str(part).strip() for part in value if str(part).strip()]
+        if not items:
+            items = list(DEFAULT_REPOS)
+
+    targets: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in items:
+        if "/" in item:
+            owner, repo = item.split("/", 1)
+        else:
+            owner, repo = org, item
+        owner, repo = owner.strip(), repo.strip()
+        if not owner or not repo:
+            continue
+        marker = (owner.lower(), repo.lower())
+        if marker in seen:
+            continue
+        seen.add(marker)
+        targets.append((owner, repo))
+    return tuple(targets)
+
+
+_COMMENT_TIME_FIELDS = (
+    "last_comment_at",
+    "comments_updated_at",
+    "comment_updated_at",
+    "last_note_at",
+    "notes_updated_at",
+)
+_COMMENT_COUNT_FIELDS = (
+    "notes",
+    "notes_count",
+    "comments_count",
+    "comment_count",
+    "user_notes_count",
+    "comments",
+)
+
+
+def extract_comment_marker(pr: dict[str, Any]) -> str | None:
+    """从 PR 列表项提取评论更新标记：优先评论更新时间，其次评论数量。"""
+    for key in _COMMENT_TIME_FIELDS:
+        value = pr.get(key)
+        if value not in (None, ""):
+            return f"t:{value}"
+    for key in _COMMENT_COUNT_FIELDS:
+        value = pr.get(key)
+        if isinstance(value, bool) or value is None:
+            continue
+        if isinstance(value, int):
+            return f"c:{value}"
+        if isinstance(value, str) and value.strip().isdigit():
+            return f"c:{int(value)}"
+    for container_key in ("stats", "comment_stats"):
+        stats = pr.get(container_key)
+        if not isinstance(stats, dict):
+            continue
+        for key in _COMMENT_COUNT_FIELDS:
+            value = stats.get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                return f"c:{value}"
+    return None
 
 
 @dataclass
@@ -671,12 +757,14 @@ class PrBot:
         state: StateStore,
         *,
         org: str = DEFAULT_ORG,
+        repos: str | Iterable[str] | None = None,
         full_scan_interval: float = DEFAULT_FULL_SCAN_INTERVAL,
         per_page: int = 100,
     ):
         self.client = client
         self.state = state
         self.org = org
+        self.repos = parse_target_repos(repos, org)
         self.full_scan_interval = full_scan_interval
         self.per_page = per_page
         self.login: str | None = None
@@ -701,7 +789,8 @@ class PrBot:
             st["last_full_scan_at"] = isoformat_utc(now)
             self.state.save()
             logger.info("首次启动，基线时间设为 %s，忽略此前历史 @", st["baseline_at"])
-        logger.info("机器人账号: @%s，目标组织: %s", login, self.org)
+        repo_text = ", ".join(f"{o}/{r}" for o, r in self.repos) or "(未配置仓库)"
+        logger.info("机器人账号: @%s，目标仓库: %s", login, repo_text)
         return login
 
     def poll_once(self) -> PollStats:
@@ -716,44 +805,61 @@ class PrBot:
             last_full is None
             or (now - last_full).total_seconds() >= self.full_scan_interval
         )
-        since = None if full_scan else last_poll - timedelta(seconds=POLL_BUFFER_SECONDS)
+        poll_since = last_poll - timedelta(seconds=POLL_BUFFER_SECONDS)
+        if full_scan:
+            # 周期补扫只回看上次补扫之后的更新，避免全量拉取组织内所有开放 PR
+            full_since = (last_full or baseline) - timedelta(
+                seconds=POLL_BUFFER_SECONDS
+            )
+            since = min(poll_since, full_since)
+        else:
+            since = poll_since
         logger.debug(
             "开始轮询（%s）",
-            "全量扫描"
-            if full_scan
-            else f"增量扫描 since={since.isoformat() if since else None}",
+            f"{'周期补扫' if full_scan else '增量扫描'} since={since.isoformat()}",
         )
 
-        prs = self.client.get_org_open_pull_requests(
-            self.org, updated_after=since, per_page=self.per_page
-        )
+        candidates: dict[str, tuple[str, str, int, str | None]] = {}
+        for owner, repo in self.repos:
+            items = self.client.get_repo_open_pull_requests(
+                owner, repo, updated_after=since, per_page=self.per_page
+            )
+            for pr in items:
+                if not isinstance(pr, dict):
+                    continue
+                if str(pr.get("state") or "").lower() not in OPEN_STATES:
+                    continue
+                raw_number = pr.get("number", pr.get("iid"))
+                try:
+                    number = int(raw_number) if raw_number is not None else None
+                except (TypeError, ValueError):
+                    number = None
+                if number is None:
+                    logger.warning(
+                        "无法解析 PR 编号，跳过: url=%s",
+                        pr.get("url") or pr.get("html_url"),
+                    )
+                    continue
+                key = f"{owner}/{repo}#{number}"
+                candidates[key] = (owner, repo, number, extract_comment_marker(pr))
 
-        candidates: dict[str, tuple[str, str, int]] = {}
-        for pr in prs:
-            if not isinstance(pr, dict):
-                continue
-            if str(pr.get("state") or "").lower() not in OPEN_STATES:
-                continue
-            owner, repo, number = _extract_pr_target(pr)
-            if not owner or not repo or number is None:
-                logger.warning(
-                    "无法解析 PR 所属仓库，跳过: number=%s url=%s",
-                    pr.get("number"),
-                    pr.get("url") or pr.get("html_url"),
-                )
-                continue
-            candidates[f"{owner}/{repo}#{number}"] = (owner, repo, number)
-
+        target_keys = {(o.lower(), r.lower()) for o, r in self.repos}
         for key in list(st.get("retry_prs") or []):
             parsed = _parse_pr_key(str(key))
-            if parsed:
-                candidates.setdefault(str(key), parsed)
+            if not parsed:
+                continue
+            if (parsed[0].lower(), parsed[1].lower()) not in target_keys:
+                st["retry_prs"].remove(str(key))
+                continue
+            candidates[str(key)] = (parsed[0], parsed[1], parsed[2], None)
 
         stats = PollStats()
-        for key, (owner, repo, number) in candidates.items():
+        for key, (owner, repo, number, comment_marker) in candidates.items():
             stats.prs_scanned += 1
             try:
-                ok = self._process_pr(owner, repo, number, baseline, stats)
+                ok = self._process_pr(
+                    owner, repo, number, comment_marker, baseline, stats
+                )
                 if ok and key in st["retry_prs"]:
                     st["retry_prs"].remove(key)
             except ApiError as exc:
@@ -761,6 +867,11 @@ class PrBot:
                 logger.error("处理 %s 失败: %s", key, exc)
                 if key not in st["retry_prs"]:
                     st["retry_prs"].append(key)
+                if exc.status == 429:
+                    logger.warning(
+                        "触发 GitCode 限流，中止本轮剩余 PR 扫描，等待下一轮重试"
+                    )
+                    break
             except Exception as exc:  # noqa: BLE001
                 stats.errors += 1
                 logger.exception("处理 %s 出现未预期错误: %s", key, exc)
@@ -779,23 +890,33 @@ class PrBot:
         owner: str,
         repo: str,
         number: int,
+        comment_marker: str | None,
         baseline: datetime,
         stats: PollStats,
     ) -> bool:
         """返回 True 表示本轮处理结束（无需重试）；False 表示需要下一轮重试。"""
         assert self.login
         key = f"{owner}/{repo}#{number}"
+        st = self.state.data
+        record = st["prs"].get(key) or {}
+        if (
+            comment_marker is not None
+            and record.get("comment_marker") == comment_marker
+        ):
+            logger.debug("%s 评论未更新（marker=%s），跳过", key, comment_marker)
+            return True
         comments = self.client.get_pull_comments(
             owner, repo, number, per_page=self.per_page
         )
+        if comment_marker is not None:
+            record = st["prs"].setdefault(key, {})
+            record["comment_marker"] = comment_marker
         mention = find_latest_mention(comments, self.login, baseline)
         if mention is None:
             return True
         mention_time, mention_info = mention
         stats.mentions_found += 1
 
-        st = self.state.data
-        record = st["prs"].get(key) or {}
         last_approved_at = parse_time(record.get("last_approved_at"))
         last_approved_sha = str(record.get("last_approved_head_sha") or "")
 
@@ -1005,6 +1126,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="GitCode 组织名（默认 Cangjie）",
     )
     parser.add_argument(
+        "--repos",
+        default=os.environ.get("GITCODE_REPOS", ",".join(DEFAULT_REPOS)),
+        help=(
+            "关注仓库列表，逗号分隔；可写仓库名或 owner/repo"
+            "（默认 cangjie_runtime,cangjie_stdx,cangjie_test）"
+        ),
+    )
+    parser.add_argument(
         "--interval",
         type=float,
         default=_env_float("GITCODE_POLL_INTERVAL", DEFAULT_INTERVAL),
@@ -1014,7 +1143,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--full-scan-interval",
         type=float,
         default=_env_float("GITCODE_FULL_SCAN_INTERVAL", DEFAULT_FULL_SCAN_INTERVAL),
-        help="全量扫描间隔秒数（默认 300）",
+        help="周期补扫间隔秒数（默认 300，仅查询上次补扫后的更新）",
     )
     parser.add_argument(
         "--state-file",
@@ -1056,6 +1185,7 @@ def main(argv: list[str] | None = None) -> int:
         client,
         state,
         org=args.org,
+        repos=args.repos,
         full_scan_interval=args.full_scan_interval,
     )
     try:
